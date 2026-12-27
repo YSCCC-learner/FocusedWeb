@@ -210,15 +210,20 @@
         <button id="btnCloseSyncModal" class="icon-btn">✕</button>
       </div>
       <p class="muted small-text">
-        填入你自己的免费 Supabase 项目信息与自定义同步码，即可在 iPhone、iPad、Windows、Mac 之间永久免费实时同步（无需苹果 688 元开发者账号）。
+        已内置免费 Supabase 云同步，只需在 iPhone、iPad、Windows、Mac 上填入<strong>同一个自定义同步码</strong>即可实时双向同步（无需苹果 688 元开发者账号）。
       </p>
       <div class="form-stack">
-        <label class="field-label">Supabase Project URL</label>
-        <input id="syncSupabaseUrl" class="text-input" placeholder="https://xxxx.supabase.co" />
-        <label class="field-label">Supabase Anon Key</label>
-        <input id="syncSupabaseKey" class="text-input" placeholder="eyJhbGciOi..." />
         <label class="field-label">自定义同步码（多设备填同一个）</label>
         <input id="syncCodeInput" class="text-input" placeholder="例如：focused-my-2026" />
+        <details style="margin-top:6px">
+          <summary class="field-label" style="cursor:pointer">高级：自定义 Supabase 后端（留空即用默认服务）</summary>
+          <div class="form-stack" style="margin-top:8px">
+            <label class="field-label">Supabase Project URL</label>
+            <input id="syncSupabaseUrl" class="text-input" placeholder="留空使用内置默认服务" />
+            <label class="field-label">Supabase Publishable / Anon Key</label>
+            <input id="syncSupabaseKey" class="text-input" placeholder="留空使用内置默认服务" />
+          </div>
+        </details>
       </div>
       <div id="syncModalMsg" class="status-msg"></div>
       <div class="modal-actions">

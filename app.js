@@ -4,6 +4,8 @@
   const STORAGE_KEY = 'FocusedPWA_StateV1';
   const LOCAL_ROUTINES_KEY = 'FocusedPWA_LocalRoutinesV2';
   const SYNC_CONFIG_KEY = 'FocusedPWA_SyncConfigV1';
+  const DEFAULT_SUPABASE_URL = 'https://hklcjsnupoueruggegdd.supabase.co';
+  const DEFAULT_SUPABASE_KEY = 'sb_publishable_AR2dg_MkoNtHkcL76j3FPQ_yvP7bV9P';
   const CATEGORIES = ['餐饮', '交通', '购物', '娱乐', '学习', '其他'];
   const MAX_PINNED_TODOS = 3;
   const SPARKLE_COLORS = ['#ffcc2e', '#38d17a', '#2ea3ff', '#ff6b61', '#b86bff', '#ffb833', '#33dbb8', '#4d8fff'];
@@ -224,55 +226,72 @@
   }
 
   function isSyncEnabled() {
-    return Boolean(syncConfig.url && syncConfig.key && syncConfig.code);
+    return Boolean(syncConfig.code && syncConfig.code.trim());
+  }
+
+  function getActiveSupabase() {
+    return {
+      url: ((syncConfig.url || '').trim() || DEFAULT_SUPABASE_URL).replace(/\/$/, ''),
+      key: (syncConfig.key || '').trim() || DEFAULT_SUPABASE_KEY,
+      code: (syncConfig.code || '').trim()
+    };
+  }
+
+  function buildSupabaseHeaders(key, extra = {}) {
+    const headers = { apikey: key, ...extra };
+    if (key.startsWith('eyJ')) {
+      headers.Authorization = `Bearer ${key}`;
+    }
+    return headers;
   }
 
   // MARK: - Supabase 免费云同步（REST API，零依赖，不包含本机周期倒计时）
   async function pushToSupabase() {
-    if (!isSyncEnabled()) return;
-    const baseUrl = syncConfig.url.replace(/\/$/, '');
+    if (!isSyncEnabled()) return { ok: false, error: '未设置同步码' };
+    const { url: baseUrl, key, code } = getActiveSupabase();
     try {
       const res = await fetch(`${baseUrl}/rest/v1/focused_sync`, {
         method: 'POST',
-        headers: {
-          apikey: syncConfig.key,
-          Authorization: `Bearer ${syncConfig.key}`,
+        headers: buildSupabaseHeaders(key, {
           'Content-Type': 'application/json',
           Prefer: 'resolution=merge-duplicates'
-        },
+        }),
         body: JSON.stringify({
-          sync_key: syncConfig.code,
+          sync_key: code,
           payload: state,
           updated_at: new Date(state.updatedAt).toISOString()
         })
       });
       if (res.ok) {
         updateSyncBadge(true, `已同步 · ${formatTimeShort(new Date())}`);
-      } else {
-        updateSyncBadge(false, '云同步失败（请检查配置）');
+        return { ok: true };
       }
+      const errText = await res.text().catch(() => '');
+      updateSyncBadge(false, `云同步失败 (${res.status})`);
+      return { ok: false, error: `HTTP ${res.status}${errText ? ' · ' + errText.slice(0, 80) : ''}` };
     } catch (_) {
       updateSyncBadge(false, '离线模式（已存本地）');
+      return { ok: false, error: '网络连接失败' };
     }
   }
 
   async function pullFromSupabase(showFeedback = false) {
     if (!isSyncEnabled()) {
-      if (showFeedback) showUndoToast('当前为本地模式，点右上角 ☁️ 可开启云同步', null);
-      return;
+      if (showFeedback) showUndoToast('当前为本地模式，点右上角 ☁️ 输入同步码即可同步', null);
+      return { ok: false, error: '未设置同步码' };
     }
-    const baseUrl = syncConfig.url.replace(/\/$/, '');
+    const { url: baseUrl, key, code } = getActiveSupabase();
     try {
       const res = await fetch(
-        `${baseUrl}/rest/v1/focused_sync?sync_key=eq.${encodeURIComponent(syncConfig.code)}&select=payload,updated_at`,
+        `${baseUrl}/rest/v1/focused_sync?sync_key=eq.${encodeURIComponent(code)}&select=payload,updated_at`,
         {
-          headers: {
-            apikey: syncConfig.key,
-            Authorization: `Bearer ${syncConfig.key}`
-          }
+          headers: buildSupabaseHeaders(key)
         }
       );
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}${errText ? ' · ' + errText.slice(0, 80) : ''}`);
+      }
       const rows = await res.json();
       if (rows.length > 0 && rows[0].payload) {
         const remote = rows[0].payload;
@@ -281,16 +300,20 @@
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
           renderAll();
         } else {
-          await pushToSupabase();
+          const pushRes = await pushToSupabase();
+          if (!pushRes.ok) return pushRes;
         }
       } else {
-        await pushToSupabase();
+        const pushRes = await pushToSupabase();
+        if (!pushRes.ok) return pushRes;
       }
       updateSyncBadge(true, `云同步正常 · ${formatTimeShort(new Date())}`);
       if (showFeedback) showUndoToast('已从云端拉取最新数据', null);
-    } catch (_) {
+      return { ok: true };
+    } catch (e) {
       updateSyncBadge(false, '同步连接失败');
-      if (showFeedback) showUndoToast('云端拉取失败，请检查网络或配置', null);
+      if (showFeedback) showUndoToast(`云端拉取失败：${e.message || '请检查网络或配置'}`, null);
+      return { ok: false, error: e.message || '请检查网络或配置' };
     }
   }
 
@@ -943,15 +966,20 @@
       const url = document.getElementById('syncSupabaseUrl').value.trim();
       const key = document.getElementById('syncSupabaseKey').value.trim();
       const code = document.getElementById('syncCodeInput').value.trim();
-      if (!url || !key || !code) {
-        document.getElementById('syncModalMsg').textContent = '请填完整 URL、Anon Key 和同步码';
+      const msgEl = document.getElementById('syncModalMsg');
+      if (!code) {
+        msgEl.textContent = '请先输入一个自定义同步码（例如 focused-my-2026）';
         return;
       }
       syncConfig = { url, key, code };
       localStorage.setItem(SYNC_CONFIG_KEY, JSON.stringify(syncConfig));
-      document.getElementById('syncModalMsg').textContent = '正在连接云端同步…';
-      await pullFromSupabase(false);
-      document.getElementById('syncModalMsg').textContent = '已保存并完成同步！';
+      msgEl.textContent = '正在连接云端同步…';
+      const result = await pullFromSupabase(false);
+      if (result && result.ok) {
+        msgEl.textContent = '✅ 已保存并完成同步！';
+      } else {
+        msgEl.textContent = `❌ 同步失败：${(result && result.error) || '请确认已在 Supabase 执行建表 SQL'}`;
+      }
     });
     document.getElementById('btnDisableSync').addEventListener('click', () => {
       syncConfig = {};
