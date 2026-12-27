@@ -2,10 +2,30 @@
   'use strict';
 
   const STORAGE_KEY = 'FocusedPWA_StateV1';
+  const LOCAL_ROUTINES_KEY = 'FocusedPWA_LocalRoutinesV2';
   const SYNC_CONFIG_KEY = 'FocusedPWA_SyncConfigV1';
   const CATEGORIES = ['餐饮', '交通', '购物', '娱乐', '学习', '其他'];
+  const MAX_PINNED_TODOS = 3;
+  const SPARKLE_COLORS = ['#ffcc2e', '#38d17a', '#2ea3ff', '#ff6b61', '#b86bff', '#ffb833', '#33dbb8', '#4d8fff'];
 
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
+
+  const defaultRoutine = () => {
+    const mins = 45;
+    const item = {
+      id: 'default-water',
+      title: '喝水',
+      intervalMinutes: mins,
+      startHour: 9,
+      endHour: 21,
+      remainingSeconds: mins * 60,
+      isRunning: true,
+      activeHoursEnabled: true,
+      nextFireDate: null
+    };
+    item.nextFireDate = adjustIntoActiveWindow(Date.now() + mins * 60000, item);
+    return item;
+  };
 
   const defaultState = () => ({
     updatedAt: Date.now(),
@@ -13,36 +33,50 @@
       lists: [{ id: 'default-list', title: '日常待办', items: [] }],
       selectedListId: 'default-list',
       completedKeys: [],
-      completedRecords: []
+      completedRecords: [],
+      pinnedKeys: []
     },
     reminders: {
       items: [],
       archivedItems: []
     },
-    routines: [
-      {
-        id: 'default-water',
-        title: '喝水',
-        intervalMinutes: 45,
-        startHour: 9,
-        endHour: 21,
-        remainingSeconds: 45 * 60,
-        isRunning: true,
-        activeHoursEnabled: true
-      }
-    ],
     expenses: {
       records: [],
       reports: []
     }
   });
 
+  // 通用时间窗口计算（供周期倒计时真实墙钟使用）
+  function isWithinActiveHours(item, now = new Date()) {
+    if (!item.activeHoursEnabled) return true;
+    const h = now.getHours();
+    if (item.startHour === item.endHour) return true;
+    if (item.startHour < item.endHour) return h >= item.startHour && h < item.endHour;
+    return h >= item.startHour || h < item.endHour;
+  }
+
+  function nextActiveWindowStart(afterMs, startHour) {
+    const d = new Date(afterMs);
+    const sameDay = new Date(d.getFullYear(), d.getMonth(), d.getDate(), startHour, 0, 0, 0);
+    if (sameDay.getTime() > afterMs) return sameDay.getTime();
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, startHour, 0, 0, 0).getTime();
+  }
+
+  function adjustIntoActiveWindow(candidateMs, item) {
+    if (!item.activeHoursEnabled) return candidateMs;
+    if (isWithinActiveHours(item, new Date(candidateMs))) return candidateMs;
+    return nextActiveWindowStart(candidateMs, item.startHour);
+  }
+
   let state = loadState();
+  let routines = loadLocalRoutines();
   let syncConfig = loadSyncConfig();
   let ui = {
     activeTab: 'todo',
     showTodoArchive: false,
     editingTodo: null, // { listTitle, oldText }
+    completingKeys: new Set(),
+    celebrationTimer: null,
     showRemArchive: false,
     editingRemId: null,
     selectedCategory: '餐饮',
@@ -52,12 +86,38 @@
     undoTimer: null
   };
 
+  function normalizeState(raw) {
+    const base = defaultState();
+    if (!raw || typeof raw !== 'object') return base;
+    const mergedTodo = Object.assign(base.todo, raw.todo || {});
+    if (!Array.isArray(mergedTodo.lists) || mergedTodo.lists.length === 0) {
+      mergedTodo.lists = base.todo.lists;
+    }
+    if (!Array.isArray(mergedTodo.completedKeys)) mergedTodo.completedKeys = [];
+    if (!Array.isArray(mergedTodo.completedRecords)) mergedTodo.completedRecords = [];
+    if (!Array.isArray(mergedTodo.pinnedKeys)) mergedTodo.pinnedKeys = [];
+
+    const mergedReminders = Object.assign(base.reminders, raw.reminders || {});
+    if (!Array.isArray(mergedReminders.items)) mergedReminders.items = [];
+    if (!Array.isArray(mergedReminders.archivedItems)) mergedReminders.archivedItems = [];
+
+    const mergedExpenses = Object.assign(base.expenses, raw.expenses || {});
+    if (!Array.isArray(mergedExpenses.records)) mergedExpenses.records = [];
+    if (!Array.isArray(mergedExpenses.reports)) mergedExpenses.reports = [];
+
+    return {
+      updatedAt: raw.updatedAt || Date.now(),
+      todo: mergedTodo,
+      reminders: mergedReminders,
+      expenses: mergedExpenses
+    };
+  }
+
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
-        return Object.assign(defaultState(), parsed);
+        return normalizeState(JSON.parse(raw));
       }
     } catch (_) {}
     return defaultState();
@@ -69,6 +129,90 @@
     if (pushCloud && isSyncEnabled()) {
       pushToSupabase();
     }
+  }
+
+  // MARK: - 周期倒计时本机独立存储（绝不走 Supabase 云同步，手机/电脑分开）
+  function loadLocalRoutines() {
+    try {
+      const rawLocal = localStorage.getItem(LOCAL_ROUTINES_KEY);
+      if (rawLocal) {
+        const arr = JSON.parse(rawLocal);
+        if (Array.isArray(arr)) return arr;
+      }
+      // 首次从旧版 state.routines 迁移到本机独立存储
+      const rawOld = localStorage.getItem(STORAGE_KEY);
+      if (rawOld) {
+        const old = JSON.parse(rawOld);
+        if (Array.isArray(old.routines) && old.routines.length > 0) {
+          const migrated = old.routines.map((r) => ({
+            ...r,
+            nextFireDate: r.isRunning
+              ? adjustIntoActiveWindow(Date.now() + Math.max(1, r.remainingSeconds || r.intervalMinutes * 60) * 1000, r)
+              : null
+          }));
+          localStorage.setItem(LOCAL_ROUTINES_KEY, JSON.stringify(migrated));
+          return migrated;
+        }
+      }
+    } catch (_) {}
+    const initial = [defaultRoutine()];
+    localStorage.setItem(LOCAL_ROUTINES_KEY, JSON.stringify(initial));
+    return initial;
+  }
+
+  function saveLocalRoutines() {
+    localStorage.setItem(LOCAL_ROUTINES_KEY, JSON.stringify(routines));
+  }
+
+  function reconcileRoutines(notify = true) {
+    const now = Date.now();
+    let dirty = false;
+    routines.forEach((item) => {
+      if (!item.isRunning) return;
+      const intervalMs = Math.max(1, item.intervalMinutes) * 60000;
+      if (!item.nextFireDate || !Number.isFinite(item.nextFireDate)) {
+        const remMs = Math.max(1, item.remainingSeconds || item.intervalMinutes * 60) * 1000;
+        item.nextFireDate = adjustIntoActiveWindow(now + remMs, item);
+        dirty = true;
+      }
+      if (now >= item.nextFireDate) {
+        if (notify) {
+          sendBrowserNotification('周期倒计时', `已满 ${item.intervalMinutes} 分钟，该「${item.title}」了！`);
+          showUndoToast(`⏰ 已满 ${item.intervalMinutes} 分钟，该「${item.title}」了！`, null);
+        }
+        let next = item.nextFireDate;
+        while (next <= now) {
+          next = adjustIntoActiveWindow(next + intervalMs, item);
+        }
+        item.nextFireDate = next;
+        dirty = true;
+      }
+      const nextRem = isWithinActiveHours(item, new Date(now))
+        ? Math.max(0, Math.ceil((item.nextFireDate - now) / 1000))
+        : Math.max(0, Math.ceil(item.intervalMinutes * 60));
+      if (nextRem !== item.remainingSeconds) {
+        item.remainingSeconds = nextRem;
+      }
+    });
+    if (dirty) saveLocalRoutines();
+  }
+
+  // MARK: - 浏览器 / PWA 通知辅助
+  function updateNotifyButton() {
+    const btn = document.getElementById('btnNotifyPerm');
+    if (!btn) return;
+    if (typeof Notification === 'undefined') {
+      btn.classList.add('hidden');
+      return;
+    }
+    btn.classList.toggle('hidden', Notification.permission === 'granted');
+  }
+
+  function sendBrowserNotification(title, body) {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    try {
+      new Notification(title, { body, icon: 'icons/icon-192.png' });
+    } catch (_) {}
   }
 
   function loadSyncConfig() {
@@ -83,7 +227,7 @@
     return Boolean(syncConfig.url && syncConfig.key && syncConfig.code);
   }
 
-  // MARK: - Supabase 免费云同步（REST API，零依赖）
+  // MARK: - Supabase 免费云同步（REST API，零依赖，不包含本机周期倒计时）
   async function pushToSupabase() {
     if (!isSyncEnabled()) return;
     const baseUrl = syncConfig.url.replace(/\/$/, '');
@@ -133,7 +277,7 @@
       if (rows.length > 0 && rows[0].payload) {
         const remote = rows[0].payload;
         if ((remote.updatedAt || 0) >= (state.updatedAt || 0)) {
-          state = Object.assign(defaultState(), remote);
+          state = normalizeState(remote);
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
           renderAll();
         } else {
@@ -144,7 +288,7 @@
       }
       updateSyncBadge(true, `云同步正常 · ${formatTimeShort(new Date())}`);
       if (showFeedback) showUndoToast('已从云端拉取最新数据', null);
-    } catch (e) {
+    } catch (_) {
       updateSyncBadge(false, '同步连接失败');
       if (showFeedback) showUndoToast('云端拉取失败，请检查网络或配置', null);
     }
@@ -156,7 +300,7 @@
     el.classList.toggle('online', online);
   }
 
-  // MARK: - 通用格式化 & 5 秒撤销浮条
+  // MARK: - 通用格式化 & 浮条提示
   const pad2 = (n) => String(n).padStart(2, '0');
   const formatTimeShort = (d) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   const formatDateTime = (ts) => {
@@ -185,12 +329,160 @@
     }, 5000);
   }
 
-  // MARK: - 模块 1：待办清单
+  function showCelebrationBanner(text) {
+    const el = document.getElementById('celebrationBanner');
+    el.textContent = text;
+    el.classList.remove('hidden');
+    // 重新触发入场动画
+    el.style.animation = 'none';
+    void el.offsetWidth;
+    el.style.animation = '';
+    clearTimeout(ui.celebrationTimer);
+    ui.celebrationTimer = setTimeout(() => {
+      el.classList.add('hidden');
+    }, 2200);
+  }
+
+  function spawnSparkleBurst(circleBtn) {
+    if (!circleBtn) return;
+    const ring = document.createElement('span');
+    ring.className = 'burst-ring';
+    circleBtn.appendChild(ring);
+    for (let i = 0; i < 8; i++) {
+      const dot = document.createElement('span');
+      dot.className = 'sparkle-dot';
+      const angle = (Math.PI / 4) * i;
+      const dist = 20;
+      dot.style.setProperty('--dx', `${Math.cos(angle) * dist}px`);
+      dot.style.setProperty('--dy', `${Math.sin(angle) * dist}px`);
+      dot.style.background = SPARKLE_COLORS[i % SPARKLE_COLORS.length];
+      circleBtn.appendChild(dot);
+    }
+  }
+
+  // MARK: - 模块 1：待办清单 + 专注常驻 + 星尘礼花完成动画
   function getCurrentTodoList() {
     return state.todo.lists.find((l) => l.id === state.todo.selectedListId) || state.todo.lists[0];
   }
 
+  function getPinnedTodoItems() {
+    const completedSet = new Set(state.todo.completedKeys);
+    const seen = new Set();
+    const out = [];
+    for (const key of state.todo.pinnedKeys || []) {
+      if (completedSet.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      const sep = key.indexOf('||');
+      if (sep < 0) continue;
+      const listTitle = key.slice(0, sep);
+      const text = key.slice(sep + 2);
+      const list = state.todo.lists.find((l) => l.title === listTitle);
+      if (!list || !list.items.includes(text)) continue;
+      out.push({ listTitle, text, key });
+      if (out.length >= MAX_PINNED_TODOS) break;
+    }
+    return out;
+  }
+
+  function isPinnedTodo(listTitle, item) {
+    return (state.todo.pinnedKeys || []).includes(`${listTitle}||${item}`);
+  }
+
+  function togglePinTodo(listTitle, item) {
+    const key = `${listTitle}||${item}`;
+    if (state.todo.completedKeys.includes(key)) return;
+    if (!Array.isArray(state.todo.pinnedKeys)) state.todo.pinnedKeys = [];
+    const idx = state.todo.pinnedKeys.indexOf(key);
+    if (idx >= 0) {
+      state.todo.pinnedKeys.splice(idx, 1);
+    } else {
+      const valid = getPinnedTodoItems().map((x) => x.key);
+      while (valid.length >= MAX_PINNED_TODOS) valid.shift();
+      valid.push(key);
+      state.todo.pinnedKeys = valid;
+    }
+    saveState();
+    renderTodos();
+  }
+
+  function clearPinnedTodos() {
+    if (!state.todo.pinnedKeys || !state.todo.pinnedKeys.length) return;
+    state.todo.pinnedKeys = [];
+    saveState();
+    renderTodos();
+  }
+
+  function getTodayCompletedTodoCount() {
+    const now = new Date();
+    return state.todo.completedRecords.filter((r) => isSameDay(r.completedDate, now)).length;
+  }
+
+  function completeTodoWithCelebration(listTitle, item, triggerEl) {
+    const key = `${listTitle}||${item}`;
+    if (state.todo.completedKeys.includes(key) || ui.completingKeys.has(key)) return;
+    ui.completingKeys.add(key);
+
+    if (navigator.vibrate) {
+      try { navigator.vibrate(18); } catch (_) {}
+    }
+
+    const rowEl = triggerEl ? triggerEl.closest('.item-row, .pinned-row') : null;
+    const circleEl = rowEl ? rowEl.querySelector('.check-circle') : null;
+    if (rowEl) rowEl.classList.add('completing');
+    if (circleEl) {
+      circleEl.classList.add('completing');
+      spawnSparkleBurst(circleEl);
+    }
+
+    setTimeout(() => {
+      ui.completingKeys.delete(key);
+      if (!state.todo.completedKeys.includes(key)) {
+        state.todo.completedKeys.push(key);
+        state.todo.pinnedKeys = (state.todo.pinnedKeys || []).filter((k) => k !== key);
+        state.todo.completedRecords.unshift({
+          id: uid(),
+          listTitle,
+          item,
+          completedDate: Date.now()
+        });
+        saveState();
+        renderTodos();
+        const count = getTodayCompletedTodoCount();
+        showCelebrationBanner(`✨ 已完成「${item}」· 今日第 ${count} 项`);
+      }
+    }, 520);
+  }
+
   function renderTodos() {
+    const pinnedBox = document.getElementById('todoPinnedBar');
+    const pinnedItems = getPinnedTodoItems();
+    if (pinnedItems.length === 0) {
+      pinnedBox.classList.add('hidden');
+      pinnedBox.innerHTML = '';
+    } else {
+      pinnedBox.classList.remove('hidden');
+      pinnedBox.innerHTML = `
+        <div class="pinned-header">
+          <div class="pinned-title-wrap">
+            <span>📌 专注常驻</span>
+            <span class="pinned-count">${pinnedItems.length}/${MAX_PINNED_TODOS}</span>
+          </div>
+          <button class="mini-btn" data-action="clear-pinned" title="取消全部专注常驻">全部取消</button>
+        </div>
+        ${pinnedItems
+          .map(
+            (p) => `<div class="pinned-row">
+              <button class="check-circle" data-action="complete-pinned" data-list="${escapeHtml(p.listTitle)}" data-item="${escapeHtml(p.text)}" title="完成并归档"></button>
+              <div class="item-body" data-action="complete-pinned" data-list="${escapeHtml(p.listTitle)}" data-item="${escapeHtml(p.text)}" style="cursor:pointer">
+                <div class="item-title">${escapeHtml(p.text)}</div>
+              </div>
+              <button class="mini-btn" data-action="toggle-pin" data-list="${escapeHtml(p.listTitle)}" data-item="${escapeHtml(p.text)}" title="移出专注常驻">取消</button>
+            </div>`
+          )
+          .join('')}
+      `;
+    }
+
     const select = document.getElementById('todoListSelect');
     select.innerHTML = state.todo.lists
       .map((l) => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.title)}</option>`)
@@ -222,12 +514,14 @@
               <button class="mini-btn blue" data-action="save-todo-edit">保存</button>
             </div>`;
           }
+          const pinned = isPinnedTodo(current.title, item);
           return `<div class="item-row">
             <button class="check-circle" data-action="complete-todo" data-item="${escapeHtml(item)}" title="完成并归档"></button>
             <div class="item-body" data-action="complete-todo" data-item="${escapeHtml(item)}" style="cursor:pointer">
               <div class="item-title">${escapeHtml(item)}</div>
             </div>
             <div class="item-actions">
+              <button class="mini-btn ${pinned ? 'pinned' : ''}" data-action="toggle-pin" data-list="${escapeHtml(current.title)}" data-item="${escapeHtml(item)}" title="${pinned ? '取消专注常驻' : '钉到专注常驻（最多 3 条）'}">📌</button>
               <button class="mini-btn" data-action="edit-todo" data-item="${escapeHtml(item)}">✏️</button>
             </div>
           </div>`;
@@ -333,19 +627,40 @@
       .join('');
   }
 
+  function checkDueReminders() {
+    const now = Date.now();
+    let changed = false;
+    state.reminders.items.forEach((item) => {
+      if (now < item.dueDate) return;
+      const dueKey = formatDateTime(item.dueDate);
+      if (item.notifiedDateKey === dueKey) return;
+      item.notifiedDateKey = dueKey;
+      sendBrowserNotification('提醒事项', item.title);
+      showUndoToast(`🔔 提醒：${item.title}`, null);
+      if (item.repeatRule && item.repeatRule !== '永不') {
+        const d = new Date(item.dueDate);
+        while (d.getTime() <= now) {
+          if (item.repeatRule === '每天') d.setDate(d.getDate() + 1);
+          else if (item.repeatRule === '每周') d.setDate(d.getDate() + 7);
+          else if (item.repeatRule === '每月') d.setMonth(d.getMonth() + 1);
+          else break;
+        }
+        item.dueDate = d.getTime();
+        item.notifiedDateKey = '';
+      }
+      changed = true;
+    });
+    if (changed) {
+      saveState();
+      if (ui.activeTab === 'reminders') renderReminders();
+    }
+  }
+
   function toLocalDateTimeInputValue(d) {
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   }
 
   // MARK: - 模块 3：周期倒计时
-  function isWithinActiveHours(item, now = new Date()) {
-    if (!item.activeHoursEnabled) return true;
-    const h = now.getHours();
-    if (item.startHour === item.endHour) return true;
-    if (item.startHour < item.endHour) return h >= item.startHour && h < item.endHour;
-    return h >= item.startHour || h < item.endHour;
-  }
-
   function formatCountdown(secs) {
     const s = Math.max(0, Math.floor(secs));
     const h = Math.floor(s / 3600);
@@ -355,12 +670,13 @@
   }
 
   function renderRoutines() {
+    updateNotifyButton();
     const box = document.getElementById('routineList');
-    if (state.routines.length === 0) {
+    if (routines.length === 0) {
       box.innerHTML = `<div class="empty-state">暂无周期倒计时</div>`;
       return;
     }
-    box.innerHTML = state.routines
+    box.innerHTML = routines
       .map((item) => {
         const inWindow = isWithinActiveHours(item);
         const status = !item.isRunning ? '已暂停' : inWindow ? '运行中' : `时段外 · ${pad2(item.startHour)}:00 恢复`;
@@ -435,7 +751,6 @@
     document.getElementById('expSubFeedback').classList.toggle('hidden', ui.expSubTab !== 'feedback');
     document.getElementById('expSubTable').classList.toggle('hidden', ui.expSubTab !== 'table');
 
-    // 明细
     const breakdownBox = document.getElementById('expBreakdown');
     if (monthTotal > 0) {
       const rows = CATEGORIES.map((cat) => {
@@ -494,7 +809,6 @@
         .join('');
     }
 
-    // 反馈
     document.getElementById('expFeedbackCards').innerHTML = `
       <div class="card">
         <strong>☀️ 日反馈（实时）</strong>
@@ -506,7 +820,6 @@
       </div>
     `;
 
-    // 表格
     const totalAll = records.reduce((a, b) => a + b.amount, 0);
     document.getElementById('expTableContainer').innerHTML = `
       <table class="exp-table">
@@ -538,6 +851,48 @@
     renderExpenses();
   }
 
+  // MARK: - 移动端输入框「收起键盘 ↓」浮钮
+  function bindKeyboardDismiss() {
+    const btn = document.getElementById('btnDismissKeyboard');
+    if (!btn) return;
+    const isTextInput = (el) => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA') return true;
+      if (tag === 'INPUT') {
+        const t = (el.type || 'text').toLowerCase();
+        return !['checkbox', 'radio', 'file', 'button', 'submit', 'hidden'].includes(t);
+      }
+      return false;
+    };
+
+    const updatePos = () => {
+      const focused = isTextInput(document.activeElement);
+      btn.classList.toggle('hidden', !focused);
+      if (!focused) return;
+      if (window.visualViewport) {
+        const offsetBottom = Math.max(0, window.innerHeight - window.visualViewport.height - window.visualViewport.offsetTop);
+        btn.style.bottom = `${offsetBottom + 12}px`;
+      } else {
+        btn.style.bottom = '14px';
+      }
+    };
+
+    document.addEventListener('focusin', updatePos);
+    document.addEventListener('focusout', () => setTimeout(updatePos, 80));
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', updatePos);
+      window.visualViewport.addEventListener('scroll', updatePos);
+    }
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+    btn.addEventListener('click', () => {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+      btn.classList.add('hidden');
+    });
+  }
+
   // MARK: - 初始化 DOM & 事件绑定
   function initHoursSelects() {
     const opts = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${pad2(h)}:00</option>`).join('');
@@ -553,7 +908,6 @@
   }
 
   function bindEvents() {
-    // 底部 Tab 切换
     const titles = { todo: '待办清单', reminders: '提醒事项', routine: '周期倒计时', expense: '支出统计' };
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -565,8 +919,16 @@
       });
     });
 
-    // 顶部刷新 & 同步弹窗
     document.getElementById('btnRefresh').addEventListener('click', () => pullFromSupabase(true));
+    document.getElementById('btnNotifyPerm').addEventListener('click', async () => {
+      if (typeof Notification === 'undefined') return;
+      try {
+        const perm = await Notification.requestPermission();
+        updateNotifyButton();
+        if (perm === 'granted') showUndoToast('已开启浏览器提醒通知', null);
+      } catch (_) {}
+    });
+
     document.getElementById('btnSyncModal').addEventListener('click', () => {
       document.getElementById('syncSupabaseUrl').value = syncConfig.url || '';
       document.getElementById('syncSupabaseKey').value = syncConfig.key || '';
@@ -598,9 +960,8 @@
       document.getElementById('syncModal').classList.add('hidden');
     });
 
-    // 备份导入导出
     document.getElementById('btnExportBackup').addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({ ...state, routines }, null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = `Focused_Backup_${new Date().toISOString().slice(0, 10)}.json`;
@@ -613,7 +974,12 @@
       reader.onload = () => {
         try {
           const imported = JSON.parse(reader.result);
-          state = Object.assign(defaultState(), imported);
+          state = normalizeState(imported);
+          if (Array.isArray(imported.routines)) {
+            routines = imported.routines;
+            saveLocalRoutines();
+            reconcileRoutines(false);
+          }
           saveState();
           renderAll();
           document.getElementById('syncModal').classList.add('hidden');
@@ -625,7 +991,6 @@
       reader.readAsText(file);
     });
 
-    // 撤销按钮
     document.getElementById('btnUndoAction').addEventListener('click', () => {
       if (ui.undoAction) {
         ui.undoAction();
@@ -634,7 +999,6 @@
       }
     });
 
-    // 待办事件
     document.getElementById('todoListSelect').addEventListener('change', (e) => {
       state.todo.selectedListId = e.target.value;
       saveState(false);
@@ -660,6 +1024,8 @@
     document.getElementById('btnDeleteList').addEventListener('click', () => {
       if (state.todo.lists.length <= 1) return;
       const cur = getCurrentTodoList();
+      const prefix = `${cur.title}||`;
+      state.todo.pinnedKeys = (state.todo.pinnedKeys || []).filter((k) => !k.startsWith(prefix));
       state.todo.lists = state.todo.lists.filter((l) => l.id !== cur.id);
       state.todo.selectedListId = state.todo.lists[0].id;
       saveState();
@@ -685,7 +1051,6 @@
       renderTodos();
     });
 
-    // 提醒事项事件
     document.getElementById('btnToggleRemArchive').addEventListener('click', () => {
       ui.showRemArchive = !ui.showRemArchive;
       renderReminders();
@@ -697,7 +1062,7 @@
       const dateStr = document.getElementById('newRemDate').value;
       const dueDate = dateStr ? new Date(dateStr).getTime() : Date.now() + 3600000;
       const repeatRule = document.getElementById('newRemRepeat').value;
-      state.reminders.items.push({ id: uid(), title, dueDate, repeatRule });
+      state.reminders.items.push({ id: uid(), title, dueDate, repeatRule, notifiedDateKey: '' });
       state.reminders.items.sort((a, b) => a.dueDate - b.dueDate);
       titleInp.value = '';
       saveState();
@@ -706,12 +1071,11 @@
     document.getElementById('btnAddRem').addEventListener('click', addReminder);
     document.getElementById('newRemTitle').addEventListener('keydown', (e) => { if (e.key === 'Enter') addReminder(); });
 
-    // 周期倒计时事件
     document.getElementById('btnAddRoutine').addEventListener('click', () => {
       const title = document.getElementById('newRoutineTitle').value.trim();
       const mins = Math.max(1, parseInt(document.getElementById('newRoutineMins').value, 10) || 45);
       if (!title) return;
-      state.routines.push({
+      const item = {
         id: uid(),
         title,
         intervalMinutes: mins,
@@ -719,13 +1083,15 @@
         endHour: parseInt(document.getElementById('newRoutineEnd').value, 10),
         remainingSeconds: mins * 60,
         isRunning: true,
-        activeHoursEnabled: document.getElementById('newRoutineActiveHours').checked
-      });
-      saveState();
+        activeHoursEnabled: document.getElementById('newRoutineActiveHours').checked,
+        nextFireDate: null
+      };
+      item.nextFireDate = adjustIntoActiveWindow(Date.now() + mins * 60000, item);
+      routines.push(item);
+      saveLocalRoutines();
       renderRoutines();
     });
 
-    // 支出统计事件
     document.getElementById('expCategoryPills').addEventListener('click', (e) => {
       const cat = e.target.dataset.cat;
       if (cat) {
@@ -784,16 +1150,17 @@
       const action = target.dataset.action;
       const id = target.dataset.id;
       const item = target.dataset.item;
+      const listTitle = target.dataset.list;
       const curList = getCurrentTodoList();
 
       if (action === 'complete-todo' && curList) {
-        const key = `${curList.title}||${item}`;
-        if (!state.todo.completedKeys.includes(key)) {
-          state.todo.completedKeys.push(key);
-          state.todo.completedRecords.unshift({ id: uid(), listTitle: curList.title, item, completedDate: Date.now() });
-          saveState();
-          renderTodos();
-        }
+        completeTodoWithCelebration(curList.title, item, target);
+      } else if (action === 'complete-pinned' && listTitle) {
+        completeTodoWithCelebration(listTitle, item, target);
+      } else if (action === 'toggle-pin' && listTitle) {
+        togglePinTodo(listTitle, item);
+      } else if (action === 'clear-pinned') {
+        clearPinnedTodos();
       } else if (action === 'edit-todo' && curList) {
         ui.editingTodo = { listTitle: curList.title, oldText: item };
         renderTodos();
@@ -803,8 +1170,11 @@
       } else if (action === 'save-todo-edit' && curList && ui.editingTodo) {
         const val = document.getElementById('editTodoField').value.trim();
         if (val) {
+          const oldKey = `${curList.title}||${ui.editingTodo.oldText}`;
+          const newKey = `${curList.title}||${val}`;
           curList.items = curList.items.map((x) => (x === ui.editingTodo.oldText ? val : x));
-          state.todo.completedKeys = state.todo.completedKeys.filter((k) => k !== `${curList.title}||${val}`);
+          state.todo.completedKeys = state.todo.completedKeys.filter((k) => k !== newKey);
+          state.todo.pinnedKeys = (state.todo.pinnedKeys || []).map((k) => (k === oldKey ? newKey : k));
         }
         ui.editingTodo = null;
         saveState();
@@ -816,6 +1186,8 @@
           state.todo.completedRecords = state.todo.completedRecords.filter(
             (r) => !(r.id === id || (r.listTitle === rec.listTitle && r.item === rec.item))
           );
+          const list = state.todo.lists.find((l) => l.title === rec.listTitle);
+          if (list && !list.items.includes(rec.item)) list.items.push(rec.item);
           saveState();
           renderTodos();
         }
@@ -843,7 +1215,7 @@
         const idx = state.reminders.archivedItems.findIndex((r) => r.id === id);
         if (idx >= 0) {
           const arc = state.reminders.archivedItems.splice(idx, 1)[0];
-          state.reminders.items.push({ id: uid(), title: arc.title, dueDate: arc.dueDate, repeatRule: arc.repeatRule });
+          state.reminders.items.push({ id: uid(), title: arc.title, dueDate: arc.dueDate, repeatRule: arc.repeatRule, notifiedDateKey: '' });
           state.reminders.items.sort((a, b) => a.dueDate - b.dueDate);
           saveState();
           renderReminders();
@@ -870,20 +1242,38 @@
           if (t) r.title = t;
           if (d) r.dueDate = new Date(d).getTime();
           r.repeatRule = document.getElementById('editRemRepeat').value;
+          r.notifiedDateKey = '';
           state.reminders.items.sort((a, b) => a.dueDate - b.dueDate);
         }
         ui.editingRemId = null;
         saveState();
         renderReminders();
       } else if (action === 'toggle-routine') {
-        const r = state.routines.find((x) => x.id === id);
-        if (r) { r.isRunning = !r.isRunning; saveState(); renderRoutines(); }
+        const r = routines.find((x) => x.id === id);
+        if (r) {
+          if (r.isRunning) {
+            reconcileRoutines(false);
+            r.isRunning = false;
+            r.nextFireDate = null;
+          } else {
+            r.isRunning = true;
+            const remMs = Math.max(1, r.remainingSeconds || r.intervalMinutes * 60) * 1000;
+            r.nextFireDate = adjustIntoActiveWindow(Date.now() + remMs, r);
+          }
+          saveLocalRoutines();
+          renderRoutines();
+        }
       } else if (action === 'reset-routine') {
-        const r = state.routines.find((x) => x.id === id);
-        if (r) { r.remainingSeconds = r.intervalMinutes * 60; saveState(); renderRoutines(); }
+        const r = routines.find((x) => x.id === id);
+        if (r) {
+          r.remainingSeconds = r.intervalMinutes * 60;
+          r.nextFireDate = r.isRunning ? adjustIntoActiveWindow(Date.now() + r.intervalMinutes * 60000, r) : null;
+          saveLocalRoutines();
+          renderRoutines();
+        }
       } else if (action === 'del-routine') {
-        state.routines = state.routines.filter((x) => x.id !== id);
-        saveState();
+        routines = routines.filter((x) => x.id !== id);
+        saveLocalRoutines();
         renderRoutines();
       } else if (action === 'edit-exp') {
         ui.editingExpId = id;
@@ -921,23 +1311,25 @@
     });
   }
 
-  // 每秒驱动周期倒计时
+  // 每秒按真实墙钟对齐本机周期倒计时 + 检测到期提醒
   setInterval(() => {
-    let changed = false;
-    const now = new Date();
-    state.routines.forEach((item) => {
-      if (!item.isRunning || !isWithinActiveHours(item, now)) return;
-      item.remainingSeconds -= 1;
-      changed = true;
-      if (item.remainingSeconds <= 0) {
-        item.remainingSeconds = item.intervalMinutes * 60;
-        showUndoToast(`⏰ 已满 ${item.intervalMinutes} 分钟，该「${item.title}」了！`, null);
-      }
-    });
-    if (changed && ui.activeTab === 'routine') renderRoutines();
+    reconcileRoutines(true);
+    if (ui.activeTab === 'routine') renderRoutines();
   }, 1000);
 
-  // 注册 Service Worker（支持 iOS/Windows 离线与安装到主屏幕）
+  setInterval(() => {
+    checkDueReminders();
+  }, 15000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      reconcileRoutines(true);
+      checkDueReminders();
+      if (ui.activeTab === 'routine') renderRoutines();
+      if (isSyncEnabled()) pullFromSupabase(false);
+    }
+  });
+
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -945,7 +1337,10 @@
   }
 
   initHoursSelects();
+  bindKeyboardDismiss();
   bindEvents();
+  reconcileRoutines(false);
+  checkDueReminders();
   renderAll();
   if (isSyncEnabled()) {
     updateSyncBadge(true, '正在连接云同步…');

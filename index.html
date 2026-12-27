@@ -34,6 +34,8 @@
     <main class="content">
       <!-- 1. 待办清单 -->
       <section id="tab-todo" class="tab-panel active">
+        <div id="todoPinnedBar" class="pinned-card hidden"></div>
+
         <div class="card compact-row">
           <select id="todoListSelect" class="select-input"></select>
           <button id="btnNewList" class="btn-secondary">+ 清单</button>
@@ -92,7 +94,10 @@
       <section id="tab-routine" class="tab-panel">
         <div class="section-header">
           <h2>周期倒计时</h2>
-          <span class="muted small-text">时段内自动循环提醒</span>
+          <div class="header-right">
+            <button id="btnNotifyPerm" class="mini-btn blue hidden">开启提醒</button>
+            <span class="muted small-text">本机独立计时 · 时段内循环</span>
+          </div>
         </div>
 
         <div class="card">
@@ -163,6 +168,12 @@
         </div>
       </section>
     </main>
+
+    <!-- 完成待办星尘成就横幅 -->
+    <div id="celebrationBanner" class="celebration-banner hidden"></div>
+
+    <!-- 移动端键盘收起浮钮 -->
+    <button id="btnDismissKeyboard" class="kbd-dismiss-btn hidden" type="button">收起键盘 ↓</button>
 
     <!-- 底部 5 秒撤销浮条 -->
     <div id="undoToast" class="undo-toast hidden">
