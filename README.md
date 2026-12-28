@@ -30,3 +30,7 @@
    ```
 3. 打开 **Focused Web** 右上角 **☁️**，填入你的 **Project URL**、**Anon Key** 和自定义 **同步码**（例如 `my-focused-2026`），在所有设备上填同一个同步码即可实时双向同步！
    *(注：周期倒计时按设备本机独立运行，不会被云同步覆盖。)*
+
+## 姊妹项目推荐
+- [**Focused 原生版（macOS / iOS / iPadOS）**](https://github.com/YSCCC-learner/Focused) — 原生 SwiftUI 体验，带 macOS 悬浮球待办、专注常驻玻璃便签、iOS 桌面小组件与免费 iCloud 云盘文件夹同步（[下载 Mac DMG](https://github.com/YSCCC-learner/Focused/releases/latest)）。
+- [**OrbitDock（macOS 双层悬浮程序坞）**](https://github.com/YSCCC-learner/OrbitDock) — 内圈悬停展开常用软件、外圈限时/无限（`∞`）任务软件、内外圈鼠标直接拖拽调序、微信/Telegram/邮件未读红点同步（[下载 Mac DMG](https://github.com/YSCCC-learner/OrbitDock/releases/latest)）。
